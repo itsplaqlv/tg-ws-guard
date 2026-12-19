@@ -465,7 +465,7 @@ if [[ $ban == y ]] && ! apt-cache show fail2ban >/dev/null 2>&1; then
 fi
 require_commands ss ip flock sysctl systemd-run curl python3
 if [[ $self_hosted == y ]]; then
-    ensure_packages dnsutils
+    ensure_packages bind9-dnsutils
     require_commands dig
     check_site_dns
     ok 'DNS configuration'

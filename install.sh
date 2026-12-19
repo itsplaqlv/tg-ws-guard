@@ -17,6 +17,8 @@ log=''
 keep_log=n
 resume=n
 resume_clean=n
+fake_tls_domain=''
+server=''
 state=/var/lib/tg-ws-guard/pending-secret
 state_dir=${state%/*}
 proxy_paths=("$runtime" "$config_dir" "$unit")
@@ -86,6 +88,11 @@ ask() {
             '') [[ $default == y ]] && return 0; return 1;;
         esac
     done
+}
+valid_fake_tls_domain() {
+    local label='[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?' pattern
+    pattern="^(${label}\.)+${label}$"
+    [[ ${#1} -le 253 && $1 =~ $pattern && ${1##*.} =~ ^[a-z] ]]
 }
 active() { systemctl is-active --quiet "$1"; }
 write_config() {
@@ -289,8 +296,12 @@ if [[ $# -eq 1 ]]; then
     [[ -d $state_dir && ! -L $state_dir && $(stat -c '%u:%a' "$state_dir") == 0:700 ]] || die 'Invalid installation state directory.'
     [[ -f $state && ! -L $state && $(stat -c '%u:%a' "$state") == 0:600 ]] || die 'No trusted pending installation found.'
     mapfile -t pending <"$state"
-    [[ ${#pending[@]} == 1 && ${pending[0]} =~ ^[0-9a-f]{32}$ ]] || die 'Invalid pending installation state.'
+    [[ ( ${#pending[@]} == 1 || ${#pending[@]} == 2 ) && ${pending[0]} =~ ^[0-9a-f]{32}$ ]] || die 'Invalid pending installation state.'
     secret=${pending[0]}
+    fake_tls_domain=${pending[1]:-}
+    if [[ -n $fake_tls_domain ]]; then
+        valid_fake_tls_domain "$fake_tls_domain" || die 'Invalid pending Fake TLS domain.'
+    fi
     resume=y
 fi
 
@@ -305,6 +316,21 @@ if [[ $resume == n ]]; then
     ! systemctl cat "$service" >/dev/null 2>&1 || die 'Existing proxy service; inspect manually.'
 else
     if ! active "$service"; then resume_clean=y; fi
+fi
+if [[ $resume == n ]]; then
+    if ask 'Enable Fake TLS' y; then
+        while true; do
+            printf 'Fake TLS domain: '
+            read -r -u 3 fake_tls_domain || die 'Input closed.'
+            fake_tls_domain=${fake_tls_domain,,}
+            if valid_fake_tls_domain "$fake_tls_domain"; then break; fi
+            warn 'Enter a public HTTPS hostname without a scheme, port or path (not this VPS).'
+        done
+    fi
+elif [[ -n $fake_tls_domain ]]; then
+    printf 'Fake TLS domain: %s (retained)\n' "$fake_tls_domain"
+else
+    printf 'Fake TLS: disabled (retained)\n'
 fi
 firewall=n; ping=n; ban=n; ssh=n; updates=n; upgrade=n; tidy=n
 upgrade_default=y
@@ -361,6 +387,55 @@ if [[ $ban == y ]] && ! apt-cache show fail2ban >/dev/null 2>&1; then
     die 'Fail2Ban unavailable. On Ubuntu check the Universe repository, or retry without Fail2Ban.'
 fi
 require_commands ss ip flock sysctl systemd-run curl python3
+if [[ -n $fake_tls_domain ]]; then
+    require_commands timeout
+    printf 'Checking Fake TLS domain...\n'
+    server=$(public_address) || server=SERVER_IP
+    if ! timeout 30 python3 -I - "$fake_tls_domain" "$server" <<'PYTHON'
+import ipaddress
+import json
+import socket
+import ssl
+import subprocess
+import sys
+
+domain, server = sys.argv[1:]
+local = {
+    ipaddress.ip_address(item["local"])
+    for interface in json.loads(subprocess.check_output(["ip", "-j", "address", "show"]))
+    for item in interface.get("addr_info", [])
+}
+if server != "SERVER_IP":
+    local.add(ipaddress.ip_address(server))
+try:
+    addresses = {
+        ipaddress.ip_address(info[4][0])
+        for info in socket.getaddrinfo(domain, 443, type=socket.SOCK_STREAM)
+    }
+except OSError:
+    raise SystemExit("Cannot resolve Fake TLS domain.")
+if not addresses or any(
+    not addr.is_global or addr.is_multicast or addr in local for addr in addresses
+):
+    raise SystemExit("Fake TLS domain must resolve to public addresses outside this VPS.")
+
+context = ssl.create_default_context()
+context.minimum_version = ssl.TLSVersion.TLSv1_3
+for addr in sorted(addresses, key=lambda a: (a.version, int(a))):
+    try:
+        with socket.create_connection((str(addr), 443), timeout=5) as conn:
+            with context.wrap_socket(conn, server_hostname=domain):
+                break
+    except OSError:
+        continue
+else:
+    raise SystemExit("Cannot establish a verified TLS 1.3 connection to Fake TLS domain.")
+PYTHON
+    then
+        die 'Fake TLS domain check failed. Choose an accessible external HTTPS hostname on a fresh install.'
+    fi
+    ok 'Fake TLS domain'
+fi
 if [[ $firewall == y ]]; then
     ensure_packages iptables nftables
     require_commands iptables-save ip6tables-save nft
@@ -454,7 +529,7 @@ if [[ $resume == n ]]; then
     [[ $secret =~ ^[0-9a-f]{32}$ ]] || die 'Could not generate secret.'
     install -d -m 0700 "$state_dir"
     pending_tmp=$(mktemp "$state_dir/pending.XXXXXXXX")
-    printf '%s\n' "$secret" >"$pending_tmp"
+    printf '%s\n%s\n' "$secret" "$fake_tls_domain" >"$pending_tmp"
     mv -T -- "$pending_tmp" "$state"
 fi
 
@@ -520,28 +595,7 @@ if [[ $ufw_mode != none ]]; then
     fi
 fi
 printf 'Installing TG WS Proxy (this may take a few minutes)...\n'
-if [[ ! -f $state_dir/runtime-ready ]]; then
-    if [[ -e $runtime || -L $runtime ]]; then
-        [[ -f $state_dir/runtime-started && -d $runtime && ! -L $runtime && $(stat -c '%u:%a' "$runtime") == 0:755 ]] || die 'Untrusted existing runtime; inspect manually.'
-        ! active "$service" || die 'Partial runtime is active; inspect manually.'
-        rm -rf -- "$runtime"
-    fi
-    touch "$state_dir/runtime-started"
-    install -d -m 0755 "$runtime"
-    run git init --quiet "$work/upstream"
-    run git -C "$work/upstream" remote add origin https://github.com/Flowseal/tg-ws-proxy.git
-    run git -C "$work/upstream" -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=90 fetch --quiet --depth 1 origin "$UPSTREAM"
-    run git -C "$work/upstream" checkout --quiet --detach FETCH_HEAD
-    [[ $(git -C "$work/upstream" rev-parse HEAD) == "$UPSTREAM" ]] || die 'Upstream revision mismatch.'
-    cp -R "$work/upstream/proxy" "$work/upstream/utils" "$work/upstream/LICENSE" "$runtime/"
-    chmod -R a+rX,go-w "$runtime"
-    run python3 -m venv "$runtime/venv"
-    run env PIP_CONFIG_FILE=/dev/null "$runtime/venv/bin/python" -m pip --isolated --disable-pip-version-check --no-cache-dir install --timeout 30 --retries 3 --only-binary=:all: 'cryptography==46.0.5' certifi 'httpx[http2]==0.28.1'
-    run "$runtime/venv/bin/python" -m pip check
-    printf '%s\n' "$UPSTREAM" >"$runtime/revision"
-    chmod 0644 "$runtime/revision"
-    chmod -R a+rX,go-w "$runtime"
-    cat >"$runtime/launch.py" <<'PYTHON'
+cat >"$work/launch.py" <<'PYTHON'
 import logging
 import os
 import re
@@ -565,13 +619,38 @@ def redact(*args, **kwargs):
 
 logging.setLogRecordFactory(redact)
 sys.argv = [sys.argv[0], "--host", "0.0.0.0", "--port", "1443", "--secret", secret]
-main()
 PYTHON
-    chmod 0644 "$runtime/launch.py"
+if [[ -n $fake_tls_domain ]]; then
+    printf 'sys.argv.extend(["--fake-tls-domain", "%s"])\n' "$fake_tls_domain" >>"$work/launch.py"
+fi
+printf 'main()\n' >>"$work/launch.py"
+if [[ ! -f $state_dir/runtime-ready ]]; then
+    if [[ -e $runtime || -L $runtime ]]; then
+        [[ -f $state_dir/runtime-started && -d $runtime && ! -L $runtime && $(stat -c '%u:%a' "$runtime") == 0:755 ]] || die 'Untrusted existing runtime; inspect manually.'
+        ! active "$service" || die 'Partial runtime is active; inspect manually.'
+        rm -rf -- "$runtime"
+    fi
+    touch "$state_dir/runtime-started"
+    install -d -m 0755 "$runtime"
+    run git init --quiet "$work/upstream"
+    run git -C "$work/upstream" remote add origin https://github.com/Flowseal/tg-ws-proxy.git
+    run git -C "$work/upstream" -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=90 fetch --quiet --depth 1 origin "$UPSTREAM"
+    run git -C "$work/upstream" checkout --quiet --detach FETCH_HEAD
+    [[ $(git -C "$work/upstream" rev-parse HEAD) == "$UPSTREAM" ]] || die 'Upstream revision mismatch.'
+    cp -R "$work/upstream/proxy" "$work/upstream/utils" "$work/upstream/LICENSE" "$runtime/"
+    chmod -R a+rX,go-w "$runtime"
+    run python3 -m venv "$runtime/venv"
+    run env PIP_CONFIG_FILE=/dev/null "$runtime/venv/bin/python" -m pip --isolated --disable-pip-version-check --no-cache-dir install --timeout 30 --retries 3 --only-binary=:all: 'cryptography==46.0.5' certifi 'httpx[http2]==0.28.1'
+    run "$runtime/venv/bin/python" -m pip check
+    printf '%s\n' "$UPSTREAM" >"$runtime/revision"
+    chmod 0644 "$runtime/revision"
+    chmod -R a+rX,go-w "$runtime"
+    install -m 0644 "$work/launch.py" "$runtime/launch.py"
     run "$runtime/venv/bin/python" "$runtime/proxy/tg_ws_proxy.py" --help
     touch "$state_dir/runtime-ready"
 fi
 [[ -d $runtime && ! -L $runtime && $(stat -c '%u:%a' "$runtime") == 0:755 && -x $runtime/venv/bin/python && -f $runtime/launch.py && -f $runtime/revision && $(cat "$runtime/revision") == "$UPSTREAM" ]] || die 'Runtime is incomplete; inspect manually.'
+[[ ! -L $runtime/launch.py && $(stat -c '%u:%a' "$runtime/launch.py") == 0:644 ]] && cmp -s "$runtime/launch.py" "$work/launch.py" || die 'Existing launcher differs from pending proxy mode; inspect manually.'
 if [[ -e $config_dir || -L $config_dir ]]; then
     [[ -d $config_dir && ! -L $config_dir && $(stat -c '%u:%a' "$config_dir") == 0:700 && -f $state_dir/config-started ]] || die 'Untrusted existing configuration; inspect manually.'
 else
@@ -861,9 +940,20 @@ if [[ $network_applied == y ]]; then verify_sysctl "$network_file"; fi
 if [[ $ping == y ]]; then verify_sysctl /etc/sysctl.d/90-tg-ws-guard-ping.conf; fi
 ok 'Service checks'
 warn 'Local checks passed. Test Telegram from another network.'
-server=$(public_address) || { server=SERVER_IP; warn 'Public IPv4 unavailable; replace SERVER_IP in the link with your VPS public address.'; }
+if [[ -z $server || $server == SERVER_IP ]]; then
+    server=$(public_address) || { server=SERVER_IP; warn 'Public IPv4 unavailable; replace SERVER_IP in the link with your VPS public address.'; }
+fi
+proxy_mode=MTProto
+link_secret="dd$secret"
+if [[ -n $fake_tls_domain ]]; then
+    proxy_mode='Fake TLS'
+    domain_hex=$(python3 -I -c 'import sys; print(sys.argv[1].encode("ascii").hex())' "$fake_tls_domain")
+    link_secret="ee$secret$domain_hex"
+fi
 rm -rf -- "$state_dir/ufw-confirmed"
 rm -f -- "$state" "$state_dir/pending-jail" "$state_dir/runtime-started" "$state_dir/runtime-ready" "$state_dir/config-started"
 rmdir "$state_dir" || warn "Installation state directory is not empty: $state_dir"
-printf '\n%sInstallation complete.%s\nServer: %s\nPort: 1443\n\nProxy link:\ntg://proxy?server=%s&port=1443&secret=dd%s\n' "$green" "$reset" "$server" "$server" "$secret"
+printf '\n%sInstallation complete.%s\nServer: %s\nPort: 1443\nMode: %s\n' "$green" "$reset" "$server" "$proxy_mode"
+if [[ -n $fake_tls_domain ]]; then printf 'Domain: %s\n' "$fake_tls_domain"; fi
+printf '\nProxy link:\ntg://proxy?server=%s&port=1443&secret=%s\n' "$server" "$link_secret"
 printf '\nUse an MTProto-compatible Telegram client. Keep the link private.\n'

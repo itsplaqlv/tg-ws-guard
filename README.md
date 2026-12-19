@@ -12,7 +12,7 @@ Automated installation of [TG WS Proxy](https://github.com/Flowseal/tg-ws-proxy)
 - Root access via SSH and a public IPv4 address (or forwarded TCP port). Only trusted users should have local access to the server.
 - At least 2 GiB free disk space on `/` and 768 MiB on an executable `/var/tmp` or `/tmp`. Recommended: at least 1 GiB RAM plus swap.
 - Access to APT repositories, GitHub and PyPI for installation.
-- Allow SSH and TCP 1443 in the provider firewall. TCP 1443 must be free. No domain or TLS certificate is required.
+- Allow SSH and TCP 1443 in the provider firewall. TCP 1443 must be free. No domain ownership or VPS TLS certificate is required. Fake TLS needs a reachable external HTTPS hostname.
 
 ## Installation
 
@@ -34,7 +34,7 @@ s=$(curl -fsSL --proto =https --proto-redir =https --connect-timeout 15 --max-ti
 '
 ```
 
-1. Select the options. Enter `Y` for yes, `N` for no, or press Enter to accept the default.
+1. Select the options. Enter `Y` for yes, `N` for no, or press Enter to accept the default. If enabling Fake TLS, enter the masking hostname.
 2. Enter `Y` at `Proceed` to start the installation.
 3. If enabling a new firewall, keep the current SSH session open. Open a second SSH connection and confirm `Second SSH session connected` within 3 minutes, only after it succeeds.
 4. Save the private proxy link and open it in Telegram. Check the connection from another network.
@@ -47,6 +47,7 @@ Defaults for a fresh installation:
 
 | Option | Default |
 | --- | --- |
+| Enable Fake TLS | Yes |
 | Update system packages | Yes |
 | Configure firewall (UFW) | Yes |
 | Block ping requests | Yes, with UFW |
@@ -71,9 +72,11 @@ Cleanup checks the APT removal plan and protects the running kernel and critical
 | Cloudflare Proxy / HTTP/2 | Enabled |
 | Cloudflare Worker / custom domain | Disabled / not set |
 | Secure transport | Enabled (upstream defaults) |
-| Fake TLS | Disabled |
+| Fake TLS | Enabled (`ee` secret) |
 | Buffer / WS pool | 256 KiB / 4 |
 | Secret | Random, persistent |
+
+If you choose `Y` at `Enable Fake TLS`, enter an external HTTPS hostname without a scheme, port or path. It must resolve to public addresses outside this VPS and support TLS 1.3. The installer checks DNS and TLS from the VPS. Choose `N` to skip the hostname and use standard MTProto with a `dd` secret. Both modes use port `1443`. Fake TLS may help with protocol filtering, but does not guarantee access when an IP address or port is blocked. The upstream proxy forwards unauthenticated TLS connections to the selected hostname.
 
 The service uses the original headless proxy without modifying its transport logic. The public IPv4 address is detected locally when possible; IP lookup services may be queried otherwise. If the IP cannot be determined, replace `SERVER_IP` in the link with your VPS public address. Upstream automatically refreshes its Cloudflare domain list and may use external fallback services, including its own HTTP fallback on TLS timeouts.
 
@@ -85,7 +88,7 @@ If an interrupted installation from `dev` has saved progress, run as `root`:
 bash -c 's=$(curl -fsSL --proto =https --proto-redir =https --connect-timeout 15 --max-time 120 https://raw.githubusercontent.com/itsplaqlv/tg-ws-guard/dev/bootstrap.sh) && [[ -n $s ]] && bash -n <<<"$s" && bash -s -- --dev --resume <<<"$s"'
 ```
 
-The secret is retained. Select the options again. Defaults may differ from a fresh installation. Selecting No does not undo changes already made. Damaged or conflicting configurations may require manual repair.
+The secret and Fake TLS mode (including its hostname) are retained. Select the remaining options again. Defaults may differ from a fresh installation. Selecting No does not undo changes already made. Damaged or conflicting configurations may require manual repair.
 
 Diagnostic logs: `/var/log/tg-ws-guard/`. Service logs:
 

@@ -1,0 +1,501 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#000000">
+<style>
+* { box-sizing: border-box; }
+html { color-scheme: dark; }
+body {
+  margin: 0;
+  background: #000;
+  color: #f5f5f5;
+  font-family: Arial, Helvetica, sans-serif;
+}
+main {
+  width: 100%;
+  min-height: 100vh;
+  min-height: 100svh;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  place-items: center;
+}
+.viewport {
+  position: relative;
+  width: min(92vw, 1120px);
+  height: clamp(390px, 48vw, 620px);
+  overflow: hidden;
+  perspective: 80em;
+  perspective-origin: 50% 0%;
+  font-size: clamp(8px, 1.19vw, 15px);
+  pointer-events: none;
+}
+@media (max-width: 650px) {
+  main { padding: 0; }
+  .viewport {
+    width: min(100vw, 520px);
+    height: clamp(310px, 93vw, 480px);
+    font-size: clamp(6.5px, 2.5vw, 12px);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .scene, .scene * { animation: none !important; }
+}
+
+.scene {
+  transform: translate(-15em, 15em) rotateX(75deg) rotate(22.5deg);
+}
+.scene, .scene * {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform-style: preserve-3d;
+}
+.assembly {
+  z-index: var(--layer);
+  transform: translate(0, calc(5em * var(--layer)));
+  animation: slide 2.1s cubic-bezier(.5, .04, .5, .96) infinite;
+}
+@keyframes slide {
+  to { transform: translate(3em, calc(5em * var(--layer))); }
+}
+.roller {
+  --start: var(--half-angle);
+  --end: calc(-1 * var(--half-angle));
+  --distance: var(--roller-radius);
+  --turn: var(--roller-turn);
+  transform: rotateY(var(--start)) translateZ(var(--distance)) rotateY(var(--turn));
+  animation: inherit;
+  animation-name: roll;
+}
+.roller:last-child {
+  --start: calc(-1 * var(--half-angle));
+  --end: var(--half-angle);
+  --distance: calc(-1 * var(--roller-radius));
+  --turn: calc(-1 * var(--half-angle));
+  z-index: -1;
+  margin: 0 12em;
+}
+@keyframes roll {
+  to { transform: rotateY(var(--end)) translateZ(var(--distance)) rotateY(var(--turn)); }
+}
+.side {
+  margin: -2em -1.5em;
+  width: 3em;
+  height: 4em;
+  transform: rotateY(calc(360deg * var(--side-index) / var(--sides))) translateZ(var(--radius));
+}
+.assembly:nth-child(1) { --layer: -1; --sides: 2; --half-angle: 90deg; --roller-radius: 1.5em; --roller-turn: -270deg; --radius: 0em; }
+.assembly:nth-child(2) { --layer: -2; --sides: 3; --half-angle: 60deg; --roller-radius: 1.73205em; --roller-turn: -120deg; --radius: 0.86603em; }
+.assembly:nth-child(3) { --layer: -3; --sides: 4; --half-angle: 45deg; --roller-radius: 2.12132em; --roller-turn: -135deg; --radius: 1.5em; }
+.assembly:nth-child(4) { --layer: -4; --sides: 5; --half-angle: 36deg; --roller-radius: 2.55195em; --roller-turn: -72deg; --radius: 2.06457em; }
+.assembly:nth-child(5) { --layer: -5; --sides: 6; --half-angle: 30deg; --roller-radius: 3em; --roller-turn: -90deg; --radius: 2.59808em; }
+.assembly:nth-child(6) { --layer: -6; --sides: 7; --half-angle: 25.71429deg; --roller-radius: 3.45715em; --roller-turn: -51.42857deg; --radius: 3.11478em; }
+.assembly:nth-child(7) { --layer: -7; --sides: 8; --half-angle: 22.5deg; --roller-radius: 3.91969em; --roller-turn: -67.5deg; --radius: 3.62132em; }
+.assembly:nth-child(8) { --layer: -8; --sides: 9; --half-angle: 20deg; --roller-radius: 4.38571em; --roller-turn: -40deg; --radius: 4.12122em; }
+.assembly:nth-child(9) { --layer: -9; --sides: 10; --half-angle: 18deg; --roller-radius: 4.8541em; --roller-turn: -54deg; --radius: 4.61653em; }
+.assembly:nth-child(10) { --layer: -10; --sides: 11; --half-angle: 16.36364deg; --roller-radius: 5.3242em; --roller-turn: -32.72727deg; --radius: 5.10853em; }
+.assembly:nth-child(11) { --layer: -11; --sides: 12; --half-angle: 15deg; --roller-radius: 5.79555em; --roller-turn: -45deg; --radius: 5.59808em; }
+.assembly:nth-child(12) { --layer: -12; --sides: 13; --half-angle: 13.84615deg; --roller-radius: 6.26787em; --roller-turn: -27.69231deg; --radius: 6.08574em; }
+.assembly:nth-child(13) { --layer: -13; --sides: 14; --half-angle: 12.85714deg; --roller-radius: 6.74094em; --roller-turn: -38.57143deg; --radius: 6.57193em; }
+.assembly:nth-child(14) { --layer: -14; --sides: 15; --half-angle: 12deg; --roller-radius: 7.2146em; --roller-turn: -24deg; --radius: 7.05695em; }
+.side:nth-child(1) { --side-index: 0; }
+.side:nth-child(2) { --side-index: 1; }
+.side:nth-child(3) { --side-index: 2; }
+.side:nth-child(4) { --side-index: 3; }
+.side:nth-child(5) { --side-index: 4; }
+.side:nth-child(6) { --side-index: 5; }
+.side:nth-child(7) { --side-index: 6; }
+.side:nth-child(8) { --side-index: 7; }
+.side:nth-child(9) { --side-index: 8; }
+.side:nth-child(10) { --side-index: 9; }
+.side:nth-child(11) { --side-index: 10; }
+.side:nth-child(12) { --side-index: 11; }
+.side:nth-child(13) { --side-index: 12; }
+.side:nth-child(14) { --side-index: 13; }
+.side:nth-child(15) { --side-index: 14; }
+
+.assembly:nth-child(n+3) .side:before { height: var(--radius); }
+.assembly:nth-child(3) .side:before { left: .125em; width: calc(3em - .125em); }
+
+.strip {
+    margin: -2em -1px;
+    width: 12em;
+    height: 4em;
+    border: solid 0.075em var(--edge);
+    background: linear-gradient(90deg, var(--edge) 0.075em, transparent 0) var(--face);
+    background-size: 3em 100%;
+}
+
+.side:before,
+.side:after {
+    box-sizing: border-box;
+    position: absolute;
+    left: 0;
+    width: inherit;
+    backface-visibility: hidden;
+    content: '';
+}
+
+.side:before {
+    top: 100%;
+    height: .125em;
+    transform-origin: 50% 0;
+    transform: rotateX(-90deg);
+    border-top: solid 0.075em var(--edge);
+    background: var(--face);
+}
+
+.side:after {
+    height: inherit;
+    border: solid 0.075em var(--edge);
+    background: var(--face);
+}
+
+</style>
+</head>
+<body>
+<main>
+  <div class="viewport" aria-hidden="true"><div class="scene">
+<div class="assembly" style="--edge:#a069ed;--face:#24183b">
+<div class="strip"></div>
+<div class="roller">
+<div class="side"></div>
+<div class="side"></div>
+</div>
+<div class="roller">
+<div class="side"></div>
+<div class="side"></div>
+</div>
+</div>
+<div class="assembly" style="--edge:#b069e4;--face:#26183a">
+<div class="strip"></div>
+<div class="roller">
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+</div>
+<div class="roller">
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+</div>
+</div>
+<div class="assembly" style="--edge:#c069da;--face:#281839">
+<div class="strip"></div>
+<div class="roller">
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+</div>
+<div class="roller">
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+</div>
+</div>
+<div class="assembly" style="--edge:#d069d1;--face:#2a1838">
+<div class="strip"></div>
+<div class="roller">
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+</div>
+<div class="roller">
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+</div>
+</div>
+<div class="assembly" style="--edge:#e169c7;--face:#2c1837">
+<div class="strip"></div>
+<div class="roller">
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+</div>
+<div class="roller">
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+</div>
+</div>
+<div class="assembly" style="--edge:#ea6fbd;--face:#2d1935">
+<div class="strip"></div>
+<div class="roller">
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+</div>
+<div class="roller">
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+</div>
+</div>
+<div class="assembly" style="--edge:#f078b3;--face:#2e1a34">
+<div class="strip"></div>
+<div class="roller">
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+</div>
+<div class="roller">
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+</div>
+</div>
+<div class="assembly" style="--edge:#f582a8;--face:#2e1b33">
+<div class="strip"></div>
+<div class="roller">
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+</div>
+<div class="roller">
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+</div>
+</div>
+<div class="assembly" style="--edge:#fb8b9e;--face:#2f1c32">
+<div class="strip"></div>
+<div class="roller">
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+</div>
+<div class="roller">
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+</div>
+</div>
+<div class="assembly" style="--edge:#ff9597;--face:#2f1d31">
+<div class="strip"></div>
+<div class="roller">
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+</div>
+<div class="roller">
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+</div>
+</div>
+<div class="assembly" style="--edge:#ffa296;--face:#2f1f31">
+<div class="strip"></div>
+<div class="roller">
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+</div>
+<div class="roller">
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+</div>
+</div>
+<div class="assembly" style="--edge:#ffae95;--face:#2f2031">
+<div class="strip"></div>
+<div class="roller">
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+</div>
+<div class="roller">
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+</div>
+</div>
+<div class="assembly" style="--edge:#ffbb94;--face:#2f2231">
+<div class="strip"></div>
+<div class="roller">
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+</div>
+<div class="roller">
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+</div>
+</div>
+<div class="assembly" style="--edge:#ffc793;--face:#2f2330">
+<div class="strip"></div>
+<div class="roller">
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+</div>
+<div class="roller">
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+<div class="side"></div>
+</div>
+</div>
+</div></div>
+</main>
+</body>
+</html>

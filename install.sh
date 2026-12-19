@@ -17,8 +17,18 @@ log=''
 keep_log=n
 resume=n
 resume_clean=n
+self_hosted=n
 fake_tls_domain=''
+email=''
 server=''
+proxy_host=0.0.0.0
+proxy_port=443
+site_root=/srv/tg-ws-site
+acme_root=/var/lib/tg-ws-guard-acme
+site_conf=/etc/nginx/conf.d/90-tg-ws-guard.conf
+stream_conf=/etc/nginx/modules-enabled/99-tg-ws-guard-stream.conf
+renew_hook=/etc/letsencrypt/renewal-hooks/deploy/90-tg-ws-guard-nginx
+nginx_dropin=/etc/systemd/system/nginx.service.d/90-tg-ws-guard.conf
 state=/var/lib/tg-ws-guard/pending-secret
 state_dir=${state%/*}
 proxy_paths=("$runtime" "$config_dir" "$unit")
@@ -93,6 +103,9 @@ valid_fake_tls_domain() {
     local label='[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?' pattern
     pattern="^(${label}\.)+${label}$"
     [[ ${#1} -le 253 && $1 =~ $pattern && ${1##*.} =~ ^[a-z] ]]
+}
+valid_email() {
+    [[ ${#1} -le 254 && $1 =~ ^[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]]
 }
 active() { systemctl is-active --quiet "$1"; }
 write_config() {
@@ -275,6 +288,43 @@ public_address() {
     return 1
 }
 
+check_site_dns() {
+    local reply records
+    server=$(public_address) || die 'Cannot determine public IPv4 for self-hosted mode.'
+    if ! ip -4 -o addr show scope global | awk '{sub(/\/.*/,"",$4); print $4}' | grep -Fx "$server" >/dev/null; then
+        die 'Self-hosted mode requires the public IPv4 directly assigned to this server (no NAT).'
+    fi
+    if ! reply=$(dig +time=5 +tries=2 +noall +comments +answer A "$fake_tls_domain") || ! grep -q 'status: NOERROR,' <<<"$reply"; then
+        die 'DNS A lookup failed. Check your domain and retry.'
+    fi
+    records=$(awk '$4=="A" {print $5}' <<<"$reply" | sort -u)
+    if [[ $records != "$server" ]]; then
+        warn "Server IPv4: $server; DNS A: ${records:-none}"
+        die 'DNS A must point directly to the public IPv4 of this VPS.'
+    fi
+    if ! reply=$(dig +time=5 +tries=2 +noall +comments +answer AAAA "$fake_tls_domain") || ! grep -q 'status: NOERROR,' <<<"$reply"; then
+        die 'DNS AAAA lookup failed. Check your domain and retry.'
+    fi
+    [[ -z $(awk '$4=="AAAA" {print $5}' <<<"$reply") ]] || die 'Remove AAAA records for this IPv4-only setup.'
+}
+
+check_proxy_ports() {
+    local listeners
+    listeners=$(ss -H -ltn) || die 'Cannot inspect listening ports.'
+    if [[ $self_hosted == y && -f $state_dir/site-started ]]; then
+        if [[ $resume_clean == y ]] && awk '$4 ~ /:1443$/ {found=1} END {exit !found}' <<<"$listeners"; then
+            die 'Internal TCP port 1443 is already in use.'
+        fi
+    elif [[ $resume == n || $resume_clean == y ]]; then
+        if awk '$4 ~ /:443$/ {found=1} END {exit !found}' <<<"$listeners"; then
+            die 'Required TCP port 443 is already in use.'
+        fi
+        if [[ $self_hosted == y ]] && awk '$4 ~ /:(80|1443)$/ {found=1} END {exit !found}' <<<"$listeners"; then
+            die 'Required TCP port 80 or internal port 1443 is already in use.'
+        fi
+    fi
+}
+
 printf '%sTG WS GUARD%s\n\n' "$green" "$reset"
 [[ $EUID -eq 0 ]] || die 'Run with sudo bash install.sh.'
 [[ -r /etc/os-release ]] || die 'Unsupported operating system.'
@@ -296,12 +346,16 @@ if [[ $# -eq 1 ]]; then
     [[ -d $state_dir && ! -L $state_dir && $(stat -c '%u:%a' "$state_dir") == 0:700 ]] || die 'Invalid installation state directory.'
     [[ -f $state && ! -L $state && $(stat -c '%u:%a' "$state") == 0:600 ]] || die 'No trusted pending installation found.'
     mapfile -t pending <"$state"
-    [[ ( ${#pending[@]} == 1 || ${#pending[@]} == 2 ) && ${pending[0]} =~ ^[0-9a-f]{32}$ ]] || die 'Invalid pending installation state.'
+    [[ ${#pending[@]} == 4 && ${pending[0]} =~ ^[0-9a-f]{32}$ ]] || die 'Pending state is invalid or from an older installer; finish with that version or use a clean VPS.'
     secret=${pending[0]}
-    fake_tls_domain=${pending[1]:-}
-    if [[ -n $fake_tls_domain ]]; then
-        valid_fake_tls_domain "$fake_tls_domain" || die 'Invalid pending Fake TLS domain.'
-    fi
+    self_hosted=${pending[1]}
+    fake_tls_domain=${pending[2]}
+    email=${pending[3]}
+    case $self_hosted in
+        y) valid_fake_tls_domain "$fake_tls_domain" && valid_email "$email" || die 'Invalid pending domain or email.';;
+        n) [[ -z $fake_tls_domain && -z $email ]] || die 'Invalid pending proxy mode.';;
+        *) die 'Invalid pending proxy mode.';;
+    esac
     resume=y
 fi
 
@@ -318,19 +372,38 @@ else
     if ! active "$service"; then resume_clean=y; fi
 fi
 if [[ $resume == n ]]; then
-    if ask 'Enable Fake TLS' y; then
+    if ask 'Enable self-hosted mode' y; then
+        self_hosted=y
         while true; do
-            printf 'Fake TLS domain: '
+            printf 'Domain: '
             read -r -u 3 fake_tls_domain || die 'Input closed.'
             fake_tls_domain=${fake_tls_domain,,}
             if valid_fake_tls_domain "$fake_tls_domain"; then break; fi
-            warn 'Enter a public HTTPS hostname without a scheme, port or path (not this VPS).'
+            warn 'Enter a DNS hostname without a scheme, port or path.'
+        done
+        while true; do
+            printf 'ACME email: '
+            read -r -u 3 email || die 'Input closed.'
+            if valid_email "$email"; then break; fi
+            warn 'Enter a valid contact email.'
         done
     fi
-elif [[ -n $fake_tls_domain ]]; then
-    printf 'Fake TLS domain: %s (retained)\n' "$fake_tls_domain"
+elif [[ $self_hosted == y ]]; then
+    printf 'Domain: %s (retained)\nACME email: %s (retained)\n' "$fake_tls_domain" "$email"
 else
-    printf 'Fake TLS: disabled (retained)\n'
+    printf 'Self-hosted mode: disabled (retained)\n'
+fi
+if [[ $self_hosted == y ]]; then
+    proxy_host=127.0.0.1
+    proxy_port=1443
+    source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+    [[ -f $source_dir/index.html && ! -L $source_dir/index.html && -r $source_dir/index.html ]] || die 'index.html must be next to install.sh.'
+    if [[ ! -f $state_dir/site-started ]]; then
+        for path in /etc/nginx /etc/letsencrypt "$site_root" "$acme_root" "$nginx_dropin"; do
+            [[ ! -e $path && ! -L $path ]] || die "Existing $path; use a clean VPS or integrate manually."
+        done
+        ! command -v nginx >/dev/null && ! command -v certbot >/dev/null || die 'Existing Nginx or Certbot; use a clean VPS.'
+    fi
 fi
 firewall=n; ping=n; ban=n; ssh=n; updates=n; upgrade=n; tidy=n
 upgrade_default=y
@@ -349,7 +422,11 @@ if ask 'Remove unused APT packages and clear the package cache' y; then tidy=y; 
 if [[ $upgrade == y ]]; then
     warn 'Updates may restart services. No automatic reboot.'
 fi
-warn 'Provider firewall: allow SSH and TCP 1443 only.'
+if [[ $self_hosted == y ]]; then
+    warn 'Provider firewall: allow SSH and TCP 80/443 only; keep 1443 private.'
+else
+    warn 'Provider firewall: allow SSH and TCP 443 only.'
+fi
 warn 'Existing firewall rules and policies will be retained.'
 if [[ $resume == y ]]; then warn 'Resuming the pending installation; proxy service may restart.'; fi
 if [[ $resume == y && -d $state_dir/ufw-before ]]; then warn 'Unconfirmed firewall detected. Its original settings will be restored first.'; fi
@@ -387,54 +464,11 @@ if [[ $ban == y ]] && ! apt-cache show fail2ban >/dev/null 2>&1; then
     die 'Fail2Ban unavailable. On Ubuntu check the Universe repository, or retry without Fail2Ban.'
 fi
 require_commands ss ip flock sysctl systemd-run curl python3
-if [[ -n $fake_tls_domain ]]; then
-    require_commands timeout
-    printf 'Checking Fake TLS domain...\n'
-    server=$(public_address) || server=SERVER_IP
-    if ! timeout 30 python3 -I - "$fake_tls_domain" "$server" <<'PYTHON'
-import ipaddress
-import json
-import socket
-import ssl
-import subprocess
-import sys
-
-domain, server = sys.argv[1:]
-local = {
-    ipaddress.ip_address(item["local"])
-    for interface in json.loads(subprocess.check_output(["ip", "-j", "address", "show"]))
-    for item in interface.get("addr_info", [])
-}
-if server != "SERVER_IP":
-    local.add(ipaddress.ip_address(server))
-try:
-    addresses = {
-        ipaddress.ip_address(info[4][0])
-        for info in socket.getaddrinfo(domain, 443, type=socket.SOCK_STREAM)
-    }
-except OSError:
-    raise SystemExit("Cannot resolve Fake TLS domain.")
-if not addresses or any(
-    not addr.is_global or addr.is_multicast or addr in local for addr in addresses
-):
-    raise SystemExit("Fake TLS domain must resolve to public addresses outside this VPS.")
-
-context = ssl.create_default_context()
-context.minimum_version = ssl.TLSVersion.TLSv1_3
-for addr in sorted(addresses, key=lambda a: (a.version, int(a))):
-    try:
-        with socket.create_connection((str(addr), 443), timeout=5) as conn:
-            with context.wrap_socket(conn, server_hostname=domain):
-                break
-    except OSError:
-        continue
-else:
-    raise SystemExit("Cannot establish a verified TLS 1.3 connection to Fake TLS domain.")
-PYTHON
-    then
-        die 'Fake TLS domain check failed. Choose an accessible external HTTPS hostname on a fresh install.'
-    fi
-    ok 'Fake TLS domain'
+if [[ $self_hosted == y ]]; then
+    ensure_packages dnsutils
+    require_commands dig
+    check_site_dns
+    ok 'DNS configuration'
 fi
 if [[ $firewall == y ]]; then
     ensure_packages iptables nftables
@@ -443,10 +477,7 @@ if [[ $firewall == y ]]; then
         die 'nftables.service may conflict with UFW. Configure the firewall manually.'
     fi
 fi
-listeners=$(ss -H -lntu)
-if [[ $resume == n || $resume_clean == y ]] && awk '$1 == "tcp" && $5 ~ /:1443$/ {found=1} END {exit !found}' <<<"$listeners"; then
-    die 'Required TCP port 1443 is already in use.'
-fi
+check_proxy_ports
 mapfile -t ssh_ports < <(ss -H -ltnp | awk '/"sshd"/ {sub(/^.*:/,"",$4); print $4}' | sort -un)
 if active ssh.socket; then
     while read -r endpoint _; do
@@ -485,7 +516,7 @@ if [[ $firewall == y ]]; then
             if grep -q '^ufw ' <<<"$added"; then die 'Inactive UFW has saved rules. Configure it manually.'; fi
         fi
         [[ ! -e /etc/sysctl.d/91-tg-ws-guard-network.conf ]] || die 'Existing network hardening configuration; inspect manually.'
-        warn "New UFW: allow SSH (${ssh_ports[*]}), TCP 1443; deny other incoming connections."
+        warn "New UFW: allow SSH (${ssh_ports[*]}), TCP 443$([[ $self_hosted == y ]] && printf /80 || true); deny other incoming connections."
     fi
 fi
 if [[ $ssh == y ]]; then
@@ -511,12 +542,7 @@ if [[ $upgrade == y ]]; then
         warn 'System updates require a manual reboot.'
     fi
 fi
-if [[ $resume == n || $resume_clean == y ]]; then
-    listeners=$(ss -H -lntu)
-    if awk '$1 == "tcp" && $5 ~ /:1443$/ {found=1} END {exit !found}' <<<"$listeners"; then
-        die 'Required port became occupied after system updates.'
-    fi
-fi
+check_proxy_ports
 ensure_packages openssl python3-venv
 ensure_packages --temporary git
 require_commands git curl openssl python3
@@ -529,7 +555,7 @@ if [[ $resume == n ]]; then
     [[ $secret =~ ^[0-9a-f]{32}$ ]] || die 'Could not generate secret.'
     install -d -m 0700 "$state_dir"
     pending_tmp=$(mktemp "$state_dir/pending.XXXXXXXX")
-    printf '%s\n%s\n' "$secret" "$fake_tls_domain" >"$pending_tmp"
+    printf '%s\n%s\n%s\n%s\n' "$secret" "$self_hosted" "$fake_tls_domain" "$email" >"$pending_tmp"
     mv -T -- "$pending_tmp" "$state"
 fi
 
@@ -557,7 +583,8 @@ if [[ $ufw_mode != none ]]; then
         for p in "${ssh_ports[@]}"; do run ufw allow "$p/tcp"; done
     fi
     grep -Eq '^IPV6=yes$' /etc/default/ufw || die 'UFW IPv6 support is not enabled.'
-    run ufw allow 1443/tcp
+    run ufw allow 443/tcp
+    if [[ $self_hosted == y ]]; then run ufw allow 80/tcp; fi
     if [[ $ufw_mode == new ]]; then
         systemd-run --quiet --unit="$rollback_unit" --on-active=3min --timer-property=AccuracySec=1s /usr/sbin/ufw --force disable
         run ufw --force enable
@@ -594,11 +621,128 @@ if [[ $ufw_mode != none ]]; then
         ok 'Network hardening'
     fi
 fi
+if [[ $self_hosted == y ]]; then
+    printf 'Installing HTTPS site...\n'
+    touch "$state_dir/site-started"
+    ensure_packages nginx libnginx-mod-stream certbot
+    require_commands nginx certbot
+    [[ -d /etc/nginx/conf.d && -d /etc/nginx/modules-enabled && -f /usr/lib/nginx/modules/ngx_stream_module.so ]] || die 'Nginx stream module unavailable.'
+    if [[ -e /etc/nginx/sites-enabled/default || -L /etc/nginx/sites-enabled/default ]]; then
+        [[ -L /etc/nginx/sites-enabled/default && $(readlink -f /etc/nginx/sites-enabled/default) == /etc/nginx/sites-available/default ]] || die 'Unexpected Nginx default site; inspect manually.'
+        run systemctl stop nginx.service
+        rm -f /etc/nginx/sites-enabled/default
+    fi
+    [[ -z $(find /etc/nginx/sites-enabled -mindepth 1 -maxdepth 1 -print -quit) ]] || die 'Other Nginx sites detected.'
+    for path in /etc/nginx/conf.d/*.conf; do
+        [[ ! -e $path || $path == "$site_conf" ]] || die "Other Nginx configuration: $path."
+    done
+    for path in "$site_root" "$acme_root"; do
+        if [[ -e $path || -L $path ]]; then
+            [[ -d $path && ! -L $path && $(stat -c '%u:%a' "$path") == 0:755 ]] || die "Untrusted $path."
+        else
+            install -d -m 0755 "$path"
+        fi
+    done
+    if [[ -e $site_root/index.html || -L $site_root/index.html ]]; then
+        [[ -f $site_root/index.html && ! -L $site_root/index.html && -r $site_root/index.html ]] || die 'Untrusted index.html.'
+    else
+        install -m 0644 "$source_dir/index.html" "$site_root/index.html"
+    fi
+    write_config "$work/site-http.conf" <<SITE
+server {
+    listen $server:80;
+    server_name $fake_tls_domain;
+    location ^~ /.well-known/acme-challenge/ {
+        root $acme_root;
+        default_type text/plain;
+        try_files \$uri =404;
+    }
+    location / {
+        return 301 https://$fake_tls_domain\$request_uri;
+    }
+}
+SITE
+    cert_dir=/etc/letsencrypt/live/$fake_tls_domain
+    if [[ ! -s $cert_dir/fullchain.pem || ! -s $cert_dir/privkey.pem ]]; then
+        [[ ! -e $stream_conf && ! -L $stream_conf ]] || die 'Existing stream configuration without a certificate; inspect manually.'
+        write_config "$site_conf" <"$work/site-http.conf"
+        run nginx -t
+        run systemctl enable --now nginx.service
+        run systemctl reload nginx.service
+    fi
+    run certbot certonly --webroot -w "$acme_root" --cert-name "$fake_tls_domain" -d "$fake_tls_domain" --email "$email" --agree-tos --non-interactive --keep-until-expiring
+    [[ -s $cert_dir/fullchain.pem && -s $cert_dir/privkey.pem ]] || die 'Certificate files missing.'
+    {
+        cat "$work/site-http.conf"
+        cat <<SITE
+server {
+    listen 127.0.0.1:443 ssl;
+    server_name $fake_tls_domain;
+    root $site_root;
+    index index.html;
+    ssl_certificate $cert_dir/fullchain.pem;
+    ssl_certificate_key $cert_dir/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    location / {
+        try_files \$uri \$uri/ =404;
+    }
+}
+SITE
+    } | write_config "$site_conf"
+    write_config "$stream_conf" <<STREAM
+stream {
+    server {
+        listen $server:443;
+        proxy_pass 127.0.0.1:1443;
+        proxy_protocol on;
+        proxy_connect_timeout 5s;
+        proxy_timeout 1h;
+    }
+}
+STREAM
+    install -d -m 0755 /etc/systemd/system/nginx.service.d
+    write_config "$nginx_dropin" <<'UNIT'
+[Unit]
+After=network-online.target
+Wants=network-online.target
+[Service]
+Restart=on-failure
+RestartSec=3s
+UNIT
+    run systemctl daemon-reload
+    run nginx -t
+    run systemctl enable --now nginx.service
+    run systemctl reload nginx.service
+    if [[ -e $renew_hook || -L $renew_hook ]]; then
+        [[ -f $renew_hook && ! -L $renew_hook ]] || die 'Existing renewal hook is unsafe.'
+    fi
+    install -d -m 0755 /etc/letsencrypt/renewal-hooks/deploy
+    write_config "$renew_hook" <<'HOOK'
+#!/bin/sh
+systemctl reload nginx.service
+HOOK
+    chmod 0755 "$renew_hook"
+    run systemctl enable --now certbot.timer
+    active nginx.service && systemctl is-enabled --quiet nginx.service || die 'Nginx did not start or enable.'
+    active certbot.timer && systemctl is-enabled --quiet certbot.timer || die 'Certificate renewal timer is not active and enabled.'
+    site_ready=n
+    for ((attempt=0;attempt<10;attempt++)); do
+        if curl --noproxy '*' -fsS --connect-timeout 3 --max-time 5 --resolve "$fake_tls_domain:443:127.0.0.1" "https://$fake_tls_domain/" -o "$work/site-local.html" 2>>"$log" && cmp -s "$work/site-local.html" "$site_root/index.html"; then
+            site_ready=y
+            break
+        fi
+        sleep 1
+    done
+    [[ $site_ready == y ]] || die 'Local HTTPS site verification failed.'
+    ok 'HTTPS site and certificate renewal'
+fi
+
 printf 'Installing TG WS Proxy (this may take a few minutes)...\n'
 cat >"$work/launch.py" <<'PYTHON'
 import logging
 import os
 import re
+import socket
 import sys
 from pathlib import Path
 
@@ -618,10 +762,15 @@ def redact(*args, **kwargs):
 
 
 logging.setLogRecordFactory(redact)
-sys.argv = [sys.argv[0], "--host", "0.0.0.0", "--port", "1443", "--secret", secret]
 PYTHON
-if [[ -n $fake_tls_domain ]]; then
-    printf 'sys.argv.extend(["--fake-tls-domain", "%s"])\n' "$fake_tls_domain" >>"$work/launch.py"
+printf 'sys.argv = [sys.argv[0], "--host", "%s", "--port", "%s", "--secret", secret]\n' "$proxy_host" "$proxy_port" >>"$work/launch.py"
+if [[ $self_hosted == y ]]; then
+    printf 'domain = "%s"\n' "$fake_tls_domain" >>"$work/launch.py"
+    cat >>"$work/launch.py" <<'PYTHON'
+if {item[4][0] for item in socket.getaddrinfo(domain, 443, type=socket.SOCK_STREAM)} != {"127.0.0.1"}:
+    raise SystemExit("Unsafe masking hostname resolution")
+sys.argv.extend(["--fake-tls-domain", domain, "--proxy-protocol"])
+PYTHON
 fi
 printf 'main()\n' >>"$work/launch.py"
 if [[ ! -f $state_dir/runtime-ready ]]; then
@@ -664,11 +813,41 @@ else
     printf '%s\n' "$secret" >"$credential_tmp"
     mv -T -- "$credential_tmp" "$config_dir/secret"
 fi
+if [[ $self_hosted == y ]]; then
+    run python3 -I - "$fake_tls_domain" "$work/hosts" <<'PYTHON'
+from pathlib import Path
+import sys
+domain, output = sys.argv[1:]
+lines = []
+for line in Path("/etc/hosts").read_text().splitlines():
+    body, sep, comment = line.partition("#")
+    fields = body.split()
+    if not fields:
+        lines.append(line)
+        continue
+    names = [name for name in fields[1:] if name.rstrip(".").lower() != domain]
+    if names:
+        lines.append(" ".join([fields[0], *names]))
+lines.append("127.0.0.1 " + domain)
+Path(output).write_text("\n".join(lines) + "\n")
+PYTHON
+    if [[ -e $config_dir/hosts || -L $config_dir/hosts ]]; then
+        [[ -f $config_dir/hosts && ! -L $config_dir/hosts && $(stat -c '%u:%a' "$config_dir/hosts") == 0:644 ]] || die 'Untrusted proxy hosts file.'
+        cmp -s "$config_dir/hosts" "$work/hosts" || die 'Existing service-local hosts configuration differs; inspect manually.'
+    else
+        write_config "$config_dir/hosts" <"$work/hosts"
+    fi
+fi
 cat >"$work/proxy.service" <<'UNIT'
 [Unit]
 Description=Telegram MTProto WebSocket Proxy
 After=network-online.target
 Wants=network-online.target
+UNIT
+if [[ $self_hosted == y ]]; then
+    printf 'After=nginx.service\nWants=nginx.service\n' >>"$work/proxy.service"
+fi
+cat >>"$work/proxy.service" <<'UNIT'
 
 [Service]
 Type=simple
@@ -688,8 +867,13 @@ ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
 RestrictSUIDSGID=yes
-CapabilityBoundingSet=
-AmbientCapabilities=
+UNIT
+if [[ $self_hosted == y ]]; then
+    printf 'CapabilityBoundingSet=\nAmbientCapabilities=\nBindReadOnlyPaths=/etc/tg-ws-guard/hosts:/etc/hosts\n' >>"$work/proxy.service"
+else
+    printf 'CapabilityBoundingSet=CAP_NET_BIND_SERVICE\nAmbientCapabilities=CAP_NET_BIND_SERVICE\n' >>"$work/proxy.service"
+fi
+cat >>"$work/proxy.service" <<'UNIT'
 
 [Install]
 WantedBy=multi-user.target
@@ -813,7 +997,7 @@ protected_package() {
         linux-image-[0-9]*|linux-image-unsigned-[0-9]*) return 1;;
         linux-image-*|linux-generic*|linux-virtual*|grub*|shim*) return 0;;
         libc6-dev|libssl-dev|zlib1g-dev|libgcc-*-dev|libstdc++-*-dev) return 1;;
-        cloud-init*|openssh-*|systemd*|libsystemd*|udev|libudev*|libc6*|libssl*|libgcc*|libstdc++*|libpam*|libnss*|libcap*|zlib*|bash|sudo|apt|dpkg|ca-certificates|curl|tar|gzip|util-linux|python3*|libpython3*|openssl|nftables|iptables|ufw|fail2ban|unattended-upgrades) return 0;;
+        cloud-init*|openssh-*|systemd*|libsystemd*|udev|libudev*|libc6*|libssl*|libgcc*|libstdc++*|libpam*|libnss*|libcap*|zlib*|bash|sudo|apt|dpkg|ca-certificates|curl|tar|gzip|util-linux|python3*|libpython3*|openssl|nftables|iptables|ufw|fail2ban|unattended-upgrades|nginx*|libnginx-mod-*|certbot|dnsutils|bind9-dnsutils) return 0;;
         *) return 1;;
     esac
 }
@@ -925,8 +1109,8 @@ fi
 ready=n
 for ((i=0;i<30;i++)); do
     main_pid=$(systemctl show -p MainPID --value "$service")
-    if [[ $main_pid =~ ^[1-9][0-9]*$ ]] && active "$service" && ss -H -ltnp | awk -v pid="$main_pid" '$4 == "0.0.0.0:1443" && $0 ~ ("pid=" pid "[,)]") {found=1} END {exit !found}'; then
-        if python3 -I -c 'import socket; socket.create_connection(("127.0.0.1", 1443), timeout=3).close()' >/dev/null 2>&1; then ready=y; break; fi
+    if [[ $main_pid =~ ^[1-9][0-9]*$ ]] && active "$service" && ss -H -ltnp | awk -v pid="$main_pid" -v addr="$proxy_host:$proxy_port" '$4 == addr && $0 ~ ("pid=" pid "[,)]") {found=1} END {exit !found}'; then
+        if python3 -I -c 'import socket,sys; socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=3).close()' "$proxy_port" >/dev/null 2>&1; then ready=y; break; fi
     fi
     sleep 1
 done
@@ -938,22 +1122,36 @@ if [[ $ban == y ]]; then active fail2ban.service && systemctl is-enabled --quiet
 ok 'Secret file permissions'
 if [[ $network_applied == y ]]; then verify_sysctl "$network_file"; fi
 if [[ $ping == y ]]; then verify_sysctl /etc/sysctl.d/90-tg-ws-guard-ping.conf; fi
+if [[ $self_hosted == y ]]; then
+    site_ready=n
+    for ((attempt=0;attempt<5;attempt++)); do
+        if curl --noproxy '*' -fsS --connect-timeout 5 --max-time 10 --resolve "$fake_tls_domain:443:$server" "https://$fake_tls_domain/" -o "$work/site-public.html" 2>>"$log" && cmp -s "$work/site-public.html" "$site_root/index.html"; then
+            site_ready=y
+            break
+        fi
+        sleep 1
+    done
+    [[ $site_ready == y ]] || die 'HTTPS via proxy did not return the site.'
+    ok 'HTTPS through proxy'
+fi
 ok 'Service checks'
 warn 'Local checks passed. Test Telegram from another network.'
 if [[ -z $server || $server == SERVER_IP ]]; then
     server=$(public_address) || { server=SERVER_IP; warn 'Public IPv4 unavailable; replace SERVER_IP in the link with your VPS public address.'; }
 fi
 proxy_mode=MTProto
+link_host=$server
 link_secret="dd$secret"
-if [[ -n $fake_tls_domain ]]; then
-    proxy_mode='Fake TLS'
+if [[ $self_hosted == y ]]; then
+    proxy_mode='Self-hosted'
+    link_host=$fake_tls_domain
     domain_hex=$(python3 -I -c 'import sys; print(sys.argv[1].encode("ascii").hex())' "$fake_tls_domain")
     link_secret="ee$secret$domain_hex"
 fi
 rm -rf -- "$state_dir/ufw-confirmed"
-rm -f -- "$state" "$state_dir/pending-jail" "$state_dir/runtime-started" "$state_dir/runtime-ready" "$state_dir/config-started"
+rm -f -- "$state" "$state_dir/pending-jail" "$state_dir/runtime-started" "$state_dir/runtime-ready" "$state_dir/config-started" "$state_dir/site-started"
 rmdir "$state_dir" || warn "Installation state directory is not empty: $state_dir"
-printf '\n%sInstallation complete.%s\nServer: %s\nPort: 1443\nMode: %s\n' "$green" "$reset" "$server" "$proxy_mode"
-if [[ -n $fake_tls_domain ]]; then printf 'Domain: %s\n' "$fake_tls_domain"; fi
-printf '\nProxy link:\ntg://proxy?server=%s&port=1443&secret=%s\n' "$server" "$link_secret"
+printf '\n%sInstallation complete.%s\nServer: %s\nPort: 443\nMode: %s\n' "$green" "$reset" "$server" "$proxy_mode"
+if [[ $self_hosted == y ]]; then printf 'Domain: %s\nWebsite: https://%s/\n' "$fake_tls_domain" "$fake_tls_domain"; fi
+printf '\nProxy link:\ntg://proxy?server=%s&port=443&secret=%s\n' "$link_host" "$link_secret"
 printf '\nUse an MTProto-compatible Telegram client. Keep the link private.\n'

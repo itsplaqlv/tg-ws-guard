@@ -51,6 +51,7 @@ bootstrap() (
     if [[ $dev == n && -f ${BASH_SOURCE[0]:-} ]]; then
         local_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
         if [[ -f $local_dir/install.sh ]]; then
+            [[ -f $local_dir/index.html && ! -L $local_dir/index.html ]] || { printf '[ERROR] index.html is missing.\n' >&2; exit 1; }
             bash -n "$local_dir/install.sh"
             bash "$local_dir/install.sh" "${installer_args[@]}" </dev/tty
             exit $?
@@ -69,7 +70,7 @@ bootstrap() (
     source_dir="$work/source"
     mkdir -m 0700 "$source_dir"
     tar -xzf "$work/source.tar.gz" -C "$source_dir" --strip-components=1 --no-same-owner --no-same-permissions
-    if [[ ! -f $source_dir/install.sh ]]; then
+    if [[ ! -f $source_dir/install.sh || ! -f $source_dir/index.html || -L $source_dir/index.html ]]; then
         printf '[ERROR] Installation files are missing.\n' >&2
         exit 1
     fi

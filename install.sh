@@ -8,6 +8,11 @@ runtime=/opt/tg-ws-guard
 config_dir=/etc/tg-ws-guard
 unit=/etc/systemd/system/tg-ws-proxy.service
 service=tg-ws-proxy.service
+dpi_service=tg-ws-guard-dpi.service
+dpi_unit=/etc/systemd/system/$dpi_service
+dpi_file=$config_dir/dpi.nft
+dpi_table=tg_ws_guard_dpi
+dpi=n
 work=''
 ufw_backup=''
 network_applied=n
@@ -405,6 +410,9 @@ if [[ $self_hosted == y ]]; then
         ! command -v nginx >/dev/null && ! command -v certbot >/dev/null || die 'Existing Nginx or Certbot; use a clean VPS.'
     fi
 fi
+dpi_default=n
+[[ ! -f $state_dir/dpi-started ]] || dpi_default=y
+if ask 'Enable experimental DPI bypass (MSS + SYN limiting)' "$dpi_default"; then dpi=y; fi
 firewall=n; ping=n; ban=n; ssh=n; updates=n; upgrade=n; tidy=n
 upgrade_default=y
 [[ $resume == n ]] || upgrade_default=n
@@ -428,6 +436,10 @@ else
     warn 'Provider firewall: allow SSH and TCP 443 only.'
 fi
 warn 'Existing firewall rules and policies will be retained.'
+if [[ $dpi == y ]]; then
+    warn 'Experimental DPI bypass: IPv4 TCP 443 only, MSS 96 and one new SYN per source IP per second.'
+    warn 'Shared mobile IPs and HTTPS visitors may be affected. No guarantee against IP blocking.'
+fi
 if [[ $resume == y ]]; then warn 'Resuming the pending installation; proxy service may restart.'; fi
 if [[ $resume == y && -d $state_dir/ufw-before ]]; then warn 'Unconfirmed firewall detected. Its original settings will be restored first.'; fi
 ask 'Proceed' n || { printf 'Cancelled.\n'; exit 0; }
@@ -475,6 +487,19 @@ if [[ $firewall == y ]]; then
     require_commands iptables-save ip6tables-save nft
     if active nftables.service || systemctl is-enabled --quiet nftables.service; then
         die 'nftables.service may conflict with UFW. Configure the firewall manually.'
+    fi
+fi
+if [[ $dpi == y || -f $state_dir/dpi-started ]]; then
+    ensure_packages nftables
+    require_commands nft
+    if [[ $dpi == y && ! -f $state_dir/dpi-started ]]; then
+        [[ ! -e $dpi_unit && ! -L $dpi_unit && ! -e $dpi_file && ! -L $dpi_file ]] || die 'Existing DPI configuration; inspect manually.'
+        ! systemctl cat "$dpi_service" >/dev/null 2>&1 || die 'Existing DPI service; inspect manually.'
+        dpi_tables=$(nft list tables) || die 'Cannot inspect nftables.'
+        ! grep -Fxq "table ip $dpi_table" <<<"$dpi_tables" || die 'Existing DPI table; inspect manually.'
+    fi
+    if [[ $dpi == y ]] && { active nftables.service || systemctl is-enabled --quiet nftables.service; }; then
+        warn 'External nftables service may replace the DPI table on reload.'
     fi
 fi
 check_proxy_ports
@@ -1135,6 +1160,83 @@ if [[ $self_hosted == y ]]; then
     ok 'HTTPS through proxy'
 fi
 ok 'Service checks'
+if [[ $dpi == y ]]; then
+    printf 'Configuring experimental DPI bypass...\n'
+    dpi_dst=''; dpi_src=''
+    if [[ $self_hosted == y ]]; then
+        dpi_dst="ip daddr $server "
+        dpi_src="ip saddr $server "
+    fi
+    cat >"$work/dpi.nft" <<NFT
+add table ip $dpi_table
+delete table ip $dpi_table
+table ip $dpi_table {
+    set recent_ipv4 {
+        type ipv4_addr
+        flags dynamic,timeout
+        timeout 1s
+        size 65535
+    }
+    chain input {
+        type filter hook input priority -5; policy accept;
+        iifname != "lo" ${dpi_dst}tcp dport 443 tcp flags & (syn | ack) == syn counter
+        iifname != "lo" ${dpi_dst}tcp dport 443 tcp flags & (syn | ack) == syn ip saddr @recent_ipv4 counter drop
+        iifname != "lo" ${dpi_dst}tcp dport 443 tcp flags & (syn | ack) == syn add @recent_ipv4 { ip saddr }
+    }
+    chain output {
+        type filter hook output priority mangle; policy accept;
+        oifname != "lo" ${dpi_src}tcp sport 443 tcp flags & (syn | ack) == syn | ack tcp option maxseg size 97-65535 counter tcp option maxseg size set 96
+    }
+}
+NFT
+    cat >"$work/dpi.service" <<'UNIT'
+[Unit]
+Description=TG WS Guard experimental DPI bypass
+After=network-pre.target ufw.service nftables.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStartPre=/usr/sbin/nft -c -f /etc/tg-ws-guard/dpi.nft
+ExecStart=/usr/sbin/nft -f /etc/tg-ws-guard/dpi.nft
+ExecReload=/usr/sbin/nft -f /etc/tg-ws-guard/dpi.nft
+ExecStop=-/usr/sbin/nft delete table ip tg_ws_guard_dpi
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+    [[ -x /usr/sbin/nft ]] || die 'nft executable not found.'
+    run nft -c -f "$work/dpi.nft"
+    if [[ -e $dpi_unit || -L $dpi_unit ]]; then
+        [[ -f $state_dir/dpi-started && -f $dpi_unit && ! -L $dpi_unit && $(stat -c '%u:%a' "$dpi_unit") == 0:644 ]] && cmp -s "$dpi_unit" "$work/dpi.service" || die 'Existing DPI service differs; inspect manually.'
+    fi
+    if [[ -e $dpi_file || -L $dpi_file ]]; then
+        [[ -f $state_dir/dpi-started && -f $dpi_file && ! -L $dpi_file && $(stat -c '%u:%a' "$dpi_file") == 0:644 ]] && cmp -s "$dpi_file" "$work/dpi.nft" || die 'Existing DPI rules differ; inspect manually.'
+    fi
+    touch "$state_dir/dpi-started"
+    write_config "$dpi_file" <"$work/dpi.nft"
+    write_config "$dpi_unit" <"$work/dpi.service"
+    if ! {
+        systemctl daemon-reload &&
+        systemctl enable "$dpi_service" &&
+        if active "$dpi_service"; then systemctl reload "$dpi_service"; else systemctl start "$dpi_service"; fi &&
+        active "$dpi_service" &&
+        systemctl is-enabled --quiet "$dpi_service" &&
+        nft list table ip "$dpi_table"
+    } >"$work/command.log" 2>&1; then
+        cat "$work/command.log" >>"$log"
+        systemctl disable --now "$dpi_service" >>"$log" 2>&1 || true
+        nft delete table ip "$dpi_table" >>"$log" 2>&1 || true
+        die 'DPI bypass activation failed. Resume without it or inspect the diagnostic log.'
+    fi
+    ok 'Experimental DPI bypass (MSS 96 + SYN limiting)'
+elif [[ -f $state_dir/dpi-started ]]; then
+    if [[ -f $dpi_unit ]]; then run systemctl disable --now "$dpi_service"; fi
+    dpi_tables=$(nft list tables) || die 'Cannot inspect nftables.'
+    if grep -Fxq "table ip $dpi_table" <<<"$dpi_tables"; then run nft delete table ip "$dpi_table"; fi
+    rm -f -- "$dpi_unit" "$dpi_file"
+    run systemctl daemon-reload
+fi
 warn 'Local checks passed. Test Telegram from another network.'
 if [[ -z $server || $server == SERVER_IP ]]; then
     server=$(public_address) || { server=SERVER_IP; warn 'Public IPv4 unavailable; replace SERVER_IP in the link with your VPS public address.'; }
@@ -1149,9 +1251,10 @@ if [[ $self_hosted == y ]]; then
     link_secret="ee$secret$domain_hex"
 fi
 rm -rf -- "$state_dir/ufw-confirmed"
-rm -f -- "$state" "$state_dir/pending-jail" "$state_dir/runtime-started" "$state_dir/runtime-ready" "$state_dir/config-started" "$state_dir/site-started"
+rm -f -- "$state" "$state_dir/dpi-started" "$state_dir/pending-jail" "$state_dir/runtime-started" "$state_dir/runtime-ready" "$state_dir/config-started" "$state_dir/site-started"
 rmdir "$state_dir" || warn "Installation state directory is not empty: $state_dir"
 printf '\n%sInstallation complete.%s\nServer: %s\nPort: 443\nMode: %s\n' "$green" "$reset" "$server" "$proxy_mode"
 if [[ $self_hosted == y ]]; then printf 'Domain: %s\nWebsite: https://%s/\n' "$fake_tls_domain" "$fake_tls_domain"; fi
+if [[ $dpi == y ]]; then printf 'DPI bypass: enabled (experimental)\n'; fi
 printf '\nProxy link:\ntg://proxy?server=%s&port=443&secret=%s\n' "$link_host" "$link_secret"
 printf '\nUse an MTProto-compatible Telegram client. Keep the link private.\n'

@@ -49,6 +49,7 @@ Defaults for a fresh installation:
 | Option | Default |
 | --- | --- |
 | Enable self-hosted mode | Yes |
+| Enable experimental DPI bypass (MSS + SYN limiting) | No |
 | Update system packages | Yes |
 | Configure firewall (UFW) | Yes |
 | Block ping requests | Yes, with UFW |
@@ -80,6 +81,23 @@ Cleanup checks the APT removal plan and protects the running kernel and critical
 Choose `Y` at `Enable self-hosted mode` to install Nginx, a website and a Let's Encrypt certificate with automatic renewal. Nginx forwards public TCP 443 to the internal TG WS Proxy, which forwards unauthenticated TLS connections to the real local HTTPS website. Telegram uses your domain and an `ee` secret (Fake TLS), not WEB Proxy. The hostname resolves to loopback only inside the proxy service to avoid a forwarding loop. Choose `N` for standard MTProto directly on TCP 443 with a `dd` secret and no domain, website or certificate. Neither mode guarantees access through mobile network filtering.
 
 The service uses the original headless proxy without modifying its transport logic. The public IPv4 address is detected locally when possible; IP lookup services may be queried otherwise. If the IP cannot be determined, replace `SERVER_IP` in the link with your VPS public address. Upstream automatically refreshes its Cloudflare domain list and may use external fallback services, including its own HTTP fallback on TLS timeouts.
+
+### Experimental DPI bypass
+
+Choose `Y` at `Enable experimental DPI bypass (MSS + SYN limiting)` to apply both methods from [upstream issue #960](https://github.com/Flowseal/tg-ws-proxy/issues/960). The installer sets the advertised MSS to 96 bytes in IPv4 TCP SYN-ACK packets (when larger) and limits incoming SYN packets to one per source IPv4 per second. Rules target public TCP 443 in a dedicated nftables table, exclude loopback, and do not change UFW policies or open extra ports. The service restores the rules after reboot.
+
+> [!WARNING]
+> This experimental setting can slow down clients or disrupt connections sharing an IP address (including mobile CGNAT and website visitors). It cannot restore connectivity when the server IP itself is blocked. Results on MTS and Yota are unverified.
+
+Inspect counters and disable or re-enable the feature without restarting the proxy:
+
+```bash
+nft list table ip tg_ws_guard_dpi
+systemctl disable --now tg-ws-guard-dpi.service
+systemctl enable --now tg-ws-guard-dpi.service
+```
+
+If an external firewall reload removes the table, run `systemctl reload tg-ws-guard-dpi.service` while the service is active.
 
 ### Landing page
 
@@ -113,6 +131,7 @@ The installer checks the local listener and service, not end-to-end Telegram con
 - Python virtual environment and headless dependencies from upstream's Dockerfile.
 - systemd service with a dedicated dynamic user and protected persistent credentials.
 - Nginx (stream) and Certbot from system repositories for self-hosted mode.
+- nftables and a separate systemd service for optional experimental DPI bypass.
 
 APT security updates do not upgrade upstream source or Python packages in the virtual environment. Existing proxy installations are not automatically upgraded.
 

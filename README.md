@@ -2,25 +2,36 @@
 
 **English** · [Русский](README.ru.md)
 
-Install [TG WS Proxy](https://github.com/Flowseal/tg-ws-proxy) with optional server protection. Based on [TG Web Guard v1.0](https://github.com/itsplaqlv/tg-web-guard/tree/v1.0).
+Automated installation of [TG WS Proxy](https://github.com/Flowseal/tg-ws-proxy) with optional server protection, based on TG Web Guard.
+
+**Version:** [dev · development](https://github.com/itsplaqlv/tg-ws-guard/tree/dev) · **Related:** [TG Web Guard](https://github.com/itsplaqlv/tg-web-guard)
 
 ## Requirements
 
 - Clean, dedicated VPS running Debian 12+ or Ubuntu 22.04+ (x86_64, systemd).
-- Root access via SSH and a public IPv4 address (or forwarded TCP port).
-- At least 2 GiB free disk space on `/` and 768 MiB on an executable `/var/tmp` or `/tmp`. Recommended: 1 GiB RAM plus swap.
+- Root access via SSH and a public IPv4 address (or forwarded TCP port). Only trusted users should have local access to the server.
+- At least 2 GiB free disk space on `/` and 768 MiB on an executable `/var/tmp` or `/tmp`. Recommended: at least 1 GiB RAM plus swap.
 - Access to APT repositories, GitHub and PyPI for installation.
 - Allow SSH and TCP 1443 in the provider firewall. TCP 1443 must be free. No domain or TLS certificate is required.
 
 ## Installation
 
 > [!IMPORTANT]
-> Development version. The repository is private and no stable release is available yet. Download the `dev` branch while signed in to GitHub, extract it, and transfer the files to your VPS. Review the scripts before running them.
+> Testing version from the `dev` branch. No stable release is available yet. The branch contents may change.
 
-Connect via SSH as `root`, enter the extracted directory, and run:
+Review [bootstrap.sh](https://github.com/itsplaqlv/tg-ws-guard/blob/dev/bootstrap.sh) and [install.sh](https://github.com/itsplaqlv/tg-ws-guard/blob/dev/install.sh). Connect via SSH as `root` (for example, `ssh root@SERVER_IP`) and run the entire block. Missing basic dependencies are installed before the setup prompts.
 
 ```bash
-bash bootstrap.sh
+bash -c '
+[[ $EUID -eq 0 ]] || { echo "Run as root." >&2; exit 1; }
+if ! command -v curl >/dev/null || [[ ! -s /etc/ssl/certs/ca-certificates.crt ]]; then
+    apt-get -o APT::Update::Error-Mode=any update &&
+    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y --no-remove --no-install-recommends curl ca-certificates &&
+    update-ca-certificates || exit 1
+fi
+s=$(curl -fsSL --proto =https --proto-redir =https --connect-timeout 15 --max-time 120 https://raw.githubusercontent.com/itsplaqlv/tg-ws-guard/dev/bootstrap.sh) &&
+[[ -n $s ]] && bash -n <<<"$s" && bash -s -- --dev <<<"$s"
+'
 ```
 
 1. Select the options. Enter `Y` for yes, `N` for no, or press Enter to accept the default.
@@ -28,7 +39,7 @@ bash bootstrap.sh
 3. If enabling a new firewall, keep the current SSH session open. Open a second SSH connection and confirm `Second SSH session connected` within 3 minutes, only after it succeeds.
 4. Save the private proxy link and open it in Telegram. Check the connection from another network.
 
-The `main` branch is reserved for stable releases; development takes place in `dev`.
+The `main` branch is reserved for stable releases. Until the first release, the installer is available in `dev`.
 
 ## Options
 
@@ -48,7 +59,9 @@ New UFW installations enable basic network hardening. Existing UFW rules and pol
 
 Cleanup checks the APT removal plan and protects the running kernel and critical packages. Some unused packages may remain. Shell history and system logs are not cleared. Updates may require a manual reboot.
 
-## Proxy settings
+## Configuration
+
+### Proxy settings
 
 | Setting | Default |
 | --- | --- |
@@ -66,10 +79,10 @@ The service uses the original headless proxy without modifying its transport log
 
 ## Recovery
 
-If an interrupted installation has saved progress, run from the same directory as `root`:
+If an interrupted installation from `dev` has saved progress, run as `root`:
 
 ```bash
-bash bootstrap.sh --resume
+bash -c 's=$(curl -fsSL --proto =https --proto-redir =https --connect-timeout 15 --max-time 120 https://raw.githubusercontent.com/itsplaqlv/tg-ws-guard/dev/bootstrap.sh) && [[ -n $s ]] && bash -n <<<"$s" && bash -s -- --dev --resume <<<"$s"'
 ```
 
 The secret is retained. Select the options again. Defaults may differ from a fresh installation. Selecting No does not undo changes already made. Damaged or conflicting configurations may require manual repair.
